@@ -1,4 +1,4 @@
-name: Build KodiMM Apex v10.1 (LG TV Auto-Key SFTP + Full Gallery)
+name: Build KodiMM Apex v10.2 (LG TV SFTP ssh-rsa Fix)
 
 on:
   workflow_dispatch:
@@ -67,8 +67,8 @@ jobs:
                   applicationId 'com.kodimm.lite'
                   minSdk 24
                   targetSdk 34
-                  versionCode 11
-                  versionName '10.1'
+                  versionCode 12
+                  versionName '10.2'
               }
 
               buildTypes {
@@ -359,8 +359,10 @@ jobs:
                   if (!usedKey && !pass.isEmpty()) session.setPassword(pass);
                   session.setConfig("StrictHostKeyChecking", "no");
                   session.setConfig("PreferredAuthentications", "publickey,password,keyboard-interactive");
-                  session.setConfig("PubkeyAcceptedAlgorithms", "+ssh-rsa,rsa-sha2-256,rsa-sha2-512");
-                  session.setConfig("server_host_key", "+ssh-rsa");
+                  String defPub = session.getConfig("PubkeyAcceptedAlgorithms");
+                  session.setConfig("PubkeyAcceptedAlgorithms", (defPub != null && !defPub.isEmpty() ? defPub + "," : "") + "ssh-rsa,rsa-sha2-256,rsa-sha2-512");
+                  String defHost = session.getConfig("server_host_key");
+                  session.setConfig("server_host_key", (defHost != null && !defHost.isEmpty() ? defHost + "," : "") + "ssh-rsa");
                   session.connect(10000);
                   return session;
               }
@@ -1676,7 +1678,7 @@ jobs:
                   header.setGravity(Gravity.CENTER_VERTICAL);
 
                   TextView appTitle = new TextView(this);
-                  appTitle.setText("🎬 KodiMM v10.1");
+                  appTitle.setText("🎬 KodiMM v10.2");
                   appTitle.setTextColor(Color.WHITE); appTitle.setTextSize(15); appTitle.setTypeface(null, Typeface.BOLD);
                   appTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                   header.addView(appTitle);
@@ -2946,15 +2948,15 @@ jobs:
           }
           EOF
 
-      - name: Build KodiMM Apex v10.1 APK
+      - name: Build KodiMM Apex v10.2 APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.1.apk
-          ls -lh KodiMM-Apex-v10.1.apk
+          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.2.apk
+          ls -lh KodiMM-Apex-v10.2.apk
 
-      - name: Upload KodiMM-Apex-v10.1.apk artifact
+      - name: Upload KodiMM-Apex-v10.2.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KodiMM-Apex-v10.1-APK
-          path: KodiMM-Apex-v10.1.apk
+          name: KodiMM-Apex-v10.2-APK
+          path: KodiMM-Apex-v10.2.apk
           retention-days: 30
