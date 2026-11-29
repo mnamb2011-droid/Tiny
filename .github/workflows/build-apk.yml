@@ -1,4 +1,4 @@
-name: Build KodiMM Apex v10.3 (Turbo Single-Session SFTP/SMB/FTP + Live Grid)
+name: Build KodiMM Apex v10.4 (Instant Video Proxy + All Kodi Poster Formats)
 
 on:
   workflow_dispatch:
@@ -67,8 +67,8 @@ jobs:
                   applicationId 'com.kodimm.lite'
                   minSdk 24
                   targetSdk 34
-                  versionCode 13
-                  versionName '10.3'
+                  versionCode 14
+                  versionName '10.4'
               }
 
               buildTypes {
@@ -168,8 +168,11 @@ jobs:
           import java.util.Collections;
           import java.util.List;
           import java.util.Locale;
+          import java.util.HashMap;
+          import java.util.Map;
           import java.util.Properties;
           import java.util.Vector;
+          import java.util.concurrent.ConcurrentHashMap;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
           import java.util.concurrent.TimeUnit;
@@ -477,15 +480,69 @@ jobs:
               }
 
               // Stream ANY remote video over HTTP with Range seeking so Android players (VLC/MX/System) play it directly!
-              public static void streamRemoteToHttp(NetConfig cfg, String remoteFilePath, String rangeHeader, OutputStream out, String mime) throws Exception {
+              private static final ConcurrentHashMap<String, Long> remoteSizeCache = new ConcurrentHashMap<>();
+              private static Session cachedSshSession = null;
+              private static String cachedSshKey = "";
+              private static final Object sshLock = new Object();
+
+              private static Session getOrOpenReusableSsh(NetConfig cfg) throws Exception {
+                  String key = cfg.host + ":" + cfg.port + ":" + cfg.user + ":" + cfg.keyPath;
+                  synchronized (sshLock) {
+                      if (cachedSshSession != null && cachedSshSession.isConnected() && key.equals(cachedSshKey)) {
+                          return cachedSshSession;
+                      }
+                      try { if (cachedSshSession != null) cachedSshSession.disconnect(); } catch (Exception ignored) {}
+                      cachedSshSession = openSshSession(cfg);
+                      cachedSshKey = key;
+                      return cachedSshSession;
+                  }
+              }
+
+              private static long resolveFtpFileSize(FTPClient ftp, String p) {
+                  try {
+                      int rc = ftp.sendCommand("SIZE", p);
+                      if (rc == 213) {
+                          String rep = ftp.getReplyString();
+                          if (rep != null) {
+                              String[] parts = rep.trim().split("\s+");
+                              if (parts.length >= 2) {
+                                  long sz = Long.parseLong(parts[1].trim());
+                                  if (sz > 0) return sz;
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {}
+                  try {
+                      FTPFile mf = ftp.mlistFile(p);
+                      if (mf != null && mf.getSize() > 0) return mf.getSize();
+                  } catch (Exception ignored) {}
+                  try {
+                      int slash = p.lastIndexOf('/');
+                      String dir = slash <= 0 ? "/" : p.substring(0, slash);
+                      String fname = slash >= 0 ? p.substring(slash + 1) : p;
+                      FTPFile[] list = ftp.listFiles(dir);
+                      if (list != null) for (FTPFile f : list) {
+                          if (fname.equals(f.getName()) && f.getSize() > 0) return f.getSize();
+                      }
+                  } catch (Exception ignored) {}
+                  return -1;
+              }
+
+              // Fast HTTP Range + HEAD Proxy for Mobile & Kodi Playback over SMB, FTP, and SFTP!
+              public static void streamRemoteToHttp(NetConfig cfg, String remoteFilePath, String rangeHeader, OutputStream out, String mime, boolean headOnly) throws Exception {
                   String p = normalizePath(remoteFilePath);
+                  String cacheKey = cfg.protocol + "|" + cfg.host + "|" + p;
                   if ("SMB".equalsIgnoreCase(cfg.protocol)) {
                       CIFSContext ctx = buildSmbContext(cfg);
                       try (SmbFile sf = new SmbFile(buildSmbUrl(cfg, p, false), ctx)) {
                           long len = sf.length();
+                          if (len <= 0) return;
+                          remoteSizeCache.put(cacheKey, len);
                           long[] se = parseRange(rangeHeader, len);
                           long start = se[0], end = se[1], contentLen = (end - start) + 1;
                           writeHttpHeaders(out, mime, start, end, len, rangeHeader != null);
+                          out.flush();
+                          if (headOnly) return;
                           try (SmbRandomAccessFile raf = sf.openRandomAccess("r")) {
                               raf.seek(start);
                               byte[] buf = new byte[65536];
@@ -493,22 +550,44 @@ jobs:
                               while (rem > 0) {
                                   int n = raf.read(buf, 0, (int) Math.min(buf.length, rem));
                                   if (n <= 0) break;
-                                  out.write(buf, 0, n);
+                                  try { out.write(buf, 0, n); } catch (Exception clientClosed) { break; }
                                   rem -= n;
                               }
                           }
-                          out.flush();
+                          try { out.flush(); } catch (Exception ignored) {}
                       }
                   } else if ("FTP".equalsIgnoreCase(cfg.protocol)) {
                       FTPClient ftp = connectFtp(cfg);
                       try {
-                          long len = -1;
-                          FTPFile[] info = ftp.listFiles(p);
-                          if (info != null && info.length > 0) len = info[0].getSize();
-                          if (len <= 0) len = 1073741824L;
+                          Long cachedLen = remoteSizeCache.get(cacheKey);
+                          long len = (cachedLen != null && cachedLen > 0) ? cachedLen : resolveFtpFileSize(ftp, p);
+                          if (len > 0) remoteSizeCache.put(cacheKey, len);
+                          if (len <= 0) {
+                              // Unknown size fallback: stream from 0 without Range lie so player doesn't seek past EOF
+                              String hdr = "HTTP/1.1 200 OK
+Content-Type: " + mime + "
+Connection: close
+
+";
+                              out.write(hdr.getBytes(StandardCharsets.UTF_8));
+                              out.flush();
+                              if (headOnly) return;
+                              try (InputStream in = ftp.retrieveFileStream(p)) {
+                                  if (in != null) {
+                                      byte[] buf = new byte[65536]; int n;
+                                      while ((n = in.read(buf)) > 0) {
+                                          try { out.write(buf, 0, n); } catch (Exception clientClosed) { break; }
+                                      }
+                                  }
+                              }
+                              try { out.flush(); } catch (Exception ignored) {}
+                              return;
+                          }
                           long[] se = parseRange(rangeHeader, len);
                           long start = se[0], end = se[1], contentLen = (end - start) + 1;
                           writeHttpHeaders(out, mime, start, end, len, rangeHeader != null);
+                          out.flush();
+                          if (headOnly) return;
                           if (start > 0) ftp.setRestartOffset(start);
                           try (InputStream in = ftp.retrieveFileStream(p)) {
                               if (in != null) {
@@ -517,54 +596,79 @@ jobs:
                                   while (rem > 0) {
                                       int n = in.read(buf, 0, (int) Math.min(buf.length, rem));
                                       if (n <= 0) break;
-                                      out.write(buf, 0, n);
+                                      try { out.write(buf, 0, n); } catch (Exception clientClosed) { break; }
                                       rem -= n;
                                   }
                               }
                           }
-                          out.flush();
-                      } finally { try { ftp.abort(); ftp.disconnect(); } catch (Exception ignored) {} }
+                          try { out.flush(); } catch (Exception ignored) {}
+                      } finally { try { ftp.disconnect(); } catch (Exception ignored) {} }
                   } else if ("SFTP".equalsIgnoreCase(cfg.protocol)) {
-                      Session session = openSshSession(cfg); ChannelSftp sftp = null;
+                      Session session = getOrOpenReusableSsh(cfg);
+                      ChannelSftp sftp = null;
                       try {
-                          sftp = (ChannelSftp) session.openChannel("sftp"); sftp.connect(10000);
-                          SftpATTRS attrs = sftp.stat(p);
-                          long len = attrs.getSize();
+                          sftp = (ChannelSftp) session.openChannel("sftp");
+                          sftp.connect(10000);
+                          Long cachedLen = remoteSizeCache.get(cacheKey);
+                          long len = (cachedLen != null && cachedLen > 0) ? cachedLen : sftp.stat(p).getSize();
+                          if (len <= 0) return;
+                          remoteSizeCache.put(cacheKey, len);
                           long[] se = parseRange(rangeHeader, len);
                           long start = se[0], end = se[1], contentLen = (end - start) + 1;
                           writeHttpHeaders(out, mime, start, end, len, rangeHeader != null);
+                          out.flush();
+                          if (headOnly) return;
                           try (InputStream in = sftp.get(p, null, start)) {
                               byte[] buf = new byte[65536];
                               long rem = contentLen;
                               while (rem > 0) {
                                   int n = in.read(buf, 0, (int) Math.min(buf.length, rem));
                                   if (n <= 0) break;
-                                  out.write(buf, 0, n);
+                                  try { out.write(buf, 0, n); } catch (Exception clientClosed) { break; }
                                   rem -= n;
                               }
                           }
-                          out.flush();
-                      } finally { if (sftp != null) sftp.disconnect(); session.disconnect(); }
+                          try { out.flush(); } catch (Exception ignored) {}
+                      } finally { if (sftp != null) try { sftp.disconnect(); } catch (Exception ignored) {} }
                   }
               }
 
               private static long[] parseRange(String rangeHeader, long len) {
                   long start = 0, end = len - 1;
                   if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                      String[] r = rangeHeader.substring(6).split("-");
-                      if (!r[0].isEmpty()) start = Long.parseLong(r[0]);
-                      if (r.length > 1 && !r[1].isEmpty()) end = Long.parseLong(r[1]);
+                      String spec = rangeHeader.substring(6).trim();
+                      int comma = spec.indexOf(',');
+                      if (comma > 0) spec = spec.substring(0, comma).trim();
+                      String[] r = spec.split("-", -1);
+                      if (!r[0].isEmpty()) {
+                          start = Long.parseLong(r[0]);
+                          if (r.length > 1 && !r[1].isEmpty()) end = Long.parseLong(r[1]);
+                      } else if (r.length > 1 && !r[1].isEmpty()) {
+                          long suffix = Long.parseLong(r[1]);
+                          start = Math.max(0, len - suffix);
+                      }
+                      if (start < 0) start = 0;
+                      if (start >= len) start = Math.max(0, len - 1);
                       if (end >= len) end = len - 1;
+                      if (end < start) end = start;
                   }
                   return new long[]{start, end};
               }
 
               private static void writeHttpHeaders(OutputStream out, String mime, long start, long end, long len, boolean partial) throws Exception {
                   long contentLen = (end - start) + 1;
-                  String hdr = (partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n")
-                      + "Content-Type: " + mime + "\r\nAccept-Ranges: bytes\r\nContent-Length: " + contentLen + "\r\n"
-                      + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + len + "\r\n" : "")
-                      + "Connection: close\r\n\r\n";
+                  String hdr = (partial ? "HTTP/1.1 206 Partial Content
+" : "HTTP/1.1 200 OK
+")
+                      + "Content-Type: " + mime + "
+Accept-Ranges: bytes
+Content-Length: " + contentLen + "
+"
+                      + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + len + "
+" : "")
+                      + "Connection: close
+
+";
                   out.write(hdr.getBytes(StandardCharsets.UTF_8));
               }
 
@@ -612,15 +716,30 @@ jobs:
                               byte[] buf = new byte[32768]; int n; while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
                           }
                       } else if ("FTP".equalsIgnoreCase(cfg.protocol)) {
-                          try (FileOutputStream fos = new FileOutputStream(localDest)) { if (!ftp.retrieveFile(p, fos)) return false; }
+                          try (FileOutputStream fos = new FileOutputStream(localDest)) {
+                              if (!ftp.retrieveFile(p, fos)) { localDest.delete(); return false; }
+                          }
                       } else if ("SFTP".equalsIgnoreCase(cfg.protocol)) {
-                          try (FileOutputStream fos = new FileOutputStream(localDest)) { sftp.get(p, fos); }
+                          try (InputStream in = sftp.get(p); FileOutputStream fos = new FileOutputStream(localDest)) {
+                              byte[] buf = new byte[32768]; int n; while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                          }
                       }
-                      return localDest.exists() && localDest.length() > 20;
-                  } catch (Exception e) { return false; }
+                      if (localDest.exists() && localDest.length() > 20) return true;
+                      localDest.delete();
+                      return false;
+                  } catch (Exception e) {
+                      try { localDest.delete(); } catch (Exception ignored) {}
+                      return false;
+                  }
               }
 
-              // Turbo Single-Session Scanner: reuses 1 SFTP/FTP/SMB connection for the entire USB library + streams live progress!
+              private static boolean isPosterFileName(String nl) {
+                  return nl.equals("poster.jpg") || nl.equals("poster.png") || nl.equals("poster.jpeg")
+                      || nl.equals("folder.jpg") || nl.equals("folder.png") || nl.equals("cover.jpg") || nl.equals("movie.jpg")
+                      || nl.endsWith("-poster.jpg") || nl.endsWith("-poster.png") || nl.endsWith("-poster.jpeg");
+              }
+
+              // Turbo Single-Session Scanner: reuses 1 SFTP/FTP/SMB connection + matches ALL Kodi poster/NFO naming conventions!
               public static List<MediaHelper.MediaItem> scanRemoteLibrary(NetConfig cfg, String remoteRootPath, boolean isMovies, File cacheRoot, ScanCallback cb) {
                   List<MediaHelper.MediaItem> items = new ArrayList<>();
                   if (cfg == null || cfg.host == null || cfg.host.trim().isEmpty() || remoteRootPath == null || remoteRootPath.trim().isEmpty()) return items;
@@ -634,19 +753,23 @@ jobs:
                       } else if ("FTP".equalsIgnoreCase(cfg.protocol)) {
                           ftp = connectFtp(cfg);
                       } else if ("SFTP".equalsIgnoreCase(cfg.protocol)) {
-                          sshSession = openSshSession(cfg);
+                          sshSession = getOrOpenReusableSsh(cfg);
                           sftp = (ChannelSftp) sshSession.openChannel("sftp");
                           sftp.connect(10000);
                       }
 
                       List<RemoteEntry> entries = listDirOnSession(cfg, remoteRootPath, smbCtx, ftp, sftp);
+                      // Index sibling files by lowercase name for loose video poster/NFO matching
+                      Map<String, RemoteEntry> rootFilesByName = new HashMap<>();
+                      for (RemoteEntry e : entries) if (!e.isDir) rootFilesByName.put(e.name.toLowerCase(Locale.US), e);
+
                       int total = entries.size();
                       int idx = 0;
                       for (RemoteEntry e : entries) {
                           idx++;
                           if (e.name.startsWith(".") || e.name.equals("KodiMM_NFO_Backup") || e.name.equals("System Volume Information") || e.name.equals("$RECYCLE.BIN")) continue;
 
-                          // (A) Loose video file directly inside USB folder
+                          // (A) Loose video file directly inside USB folder (supports <stem>-poster.jpg, <stem>.jpg, <stem>.nfo!)
                           if (!e.isDir && isMovies && isVideoName(e.name)) {
                               MediaHelper.MediaItem it = new MediaHelper.MediaItem();
                               it.isRemote = true; it.isMovie = true;
@@ -654,9 +777,30 @@ jobs:
                               it.remoteVideoPath = e.fullPath; it.remoteName = e.name; it.sizeBytes = e.size;
                               it.folder = new File(cacheRoot, "net_" + Math.abs(e.fullPath.hashCode()));
                               it.folder.mkdirs();
-                              String[] ny = MediaHelper.cleanNameAndYear(MediaHelper.stripExt(e.name));
-                              it.displayTitle = ny[0].isEmpty() ? MediaHelper.stripExt(e.name) : ny[0];
-                              if (ny[1] != null) it.year = ny[1];
+
+                              String stemL = MediaHelper.stripExt(e.name).toLowerCase(Locale.US);
+                              RemoteEntry pEntry = rootFilesByName.get(stemL + "-poster.jpg");
+                              if (pEntry == null) pEntry = rootFilesByName.get(stemL + "-poster.png");
+                              if (pEntry == null) pEntry = rootFilesByName.get(stemL + ".jpg");
+                              if (pEntry == null) pEntry = rootFilesByName.get(stemL + ".png");
+                              if (pEntry == null) pEntry = rootFilesByName.get(stemL + ".tbn");
+                              if (pEntry != null) {
+                                  it.hasPoster = true;
+                                  File lp = new File(it.folder, "poster.jpg");
+                                  if (!lp.exists() || lp.length() < 200) downloadOnSession(cfg, pEntry.fullPath, lp, smbCtx, ftp, sftp);
+                              }
+                              RemoteEntry nEntry = rootFilesByName.get(stemL + ".nfo");
+                              if (nEntry != null) {
+                                  it.hasNfo = true;
+                                  File ln = new File(it.folder, "movie.nfo");
+                                  if (!ln.exists() || ln.length() < 30) downloadOnSession(cfg, nEntry.fullPath, ln, smbCtx, ftp, sftp);
+                                  if (ln.exists() && ln.length() > 30) parseCachedNfoIntoItem(ln, it);
+                              }
+                              if (it.displayTitle.isEmpty()) {
+                                  String[] ny = MediaHelper.cleanNameAndYear(MediaHelper.stripExt(e.name));
+                                  it.displayTitle = ny[0].isEmpty() ? MediaHelper.stripExt(e.name) : ny[0];
+                                  if (ny[1] != null) it.year = ny[1];
+                              }
                               items.add(it);
                               if (cb != null) cb.onProgress(idx, total, it);
                               continue;
@@ -689,13 +833,21 @@ jobs:
                                   continue;
                               }
                               String nl = c.name.toLowerCase(Locale.US);
-                              if ((isMovies && nl.equals("movie.nfo")) || (!isMovies && nl.equals("tvshow.nfo"))) { it.hasNfo = true; nfoRemote = c.fullPath; }
-                              else if (nl.equals("poster.jpg")) { it.hasPoster = true; posterRemote = c.fullPath; }
-                              else if (nl.equals("fanart.jpg")) { it.hasFanart = true; }
-                              else if (nl.equals("clearlogo.png")) { it.hasLogo = true; }
-                              else if (nl.equals("clearart.png")) { it.hasClearArt = true; }
-                              else if (nl.endsWith(".srt")) { it.hasSrt = true; }
-                              else if (isVideoName(c.name)) {
+                              if ((isMovies && (nl.equals("movie.nfo") || (nfoRemote == null && nl.endsWith(".nfo")))) || (!isMovies && nl.equals("tvshow.nfo"))) {
+                                  it.hasNfo = true;
+                                  if (nl.equals("movie.nfo") || nl.equals("tvshow.nfo") || nfoRemote == null) nfoRemote = c.fullPath;
+                              } else if (isPosterFileName(nl)) {
+                                  it.hasPoster = true;
+                                  if (nl.equals("poster.jpg") || posterRemote == null) posterRemote = c.fullPath;
+                              } else if (nl.equals("fanart.jpg") || nl.endsWith("-fanart.jpg")) {
+                                  it.hasFanart = true;
+                              } else if (nl.equals("clearlogo.png") || nl.endsWith("-clearlogo.png")) {
+                                  it.hasLogo = true;
+                              } else if (nl.equals("clearart.png") || nl.endsWith("-clearart.png")) {
+                                  it.hasClearArt = true;
+                              } else if (nl.endsWith(".srt")) {
+                                  it.hasSrt = true;
+                              } else if (isVideoName(c.name)) {
                                   it.sizeBytes += c.size;
                                   if (!isMovies) it.episodeCount++;
                                   if (c.size > maxVidSize) { maxVidSize = c.size; it.remoteVideoPath = c.fullPath; }
@@ -704,34 +856,14 @@ jobs:
 
                           if (isMovies && it.remoteVideoPath.isEmpty()) continue;
 
-                          // Only fetch lightweight NFO & Poster over the ALREADY OPEN session (skip heavy fanart/logo during scan!)
                           File localNfo = new File(it.folder, isMovies ? "movie.nfo" : "tvshow.nfo");
                           if (nfoRemote != null && (!localNfo.exists() || localNfo.length() < 30)) {
                               downloadOnSession(cfg, nfoRemote, localNfo, smbCtx, ftp, sftp);
                           }
-                          if (localNfo.exists() && localNfo.length() > 30) {
-                              String xml = MediaHelper.readText(localNfo);
-                              it.displayTitle = MediaHelper.extractXmlTag(xml, "title");
-                              it.originalTitle = MediaHelper.extractXmlTag(xml, "originaltitle");
-                              it.year = MediaHelper.extractXmlTag(xml, "year");
-                              it.rating = MediaHelper.extractXmlTag(xml, "rating");
-                              it.imdbRating = MediaHelper.extractRatingByName(xml, "imdb");
-                              it.rtRating = MediaHelper.extractRatingByName(xml, "rottentomatoes");
-                              it.metascore = MediaHelper.extractRatingByName(xml, "metacritic");
-                              it.mpaa = MediaHelper.extractXmlTag(xml, "mpaa");
-                              it.awards = MediaHelper.extractXmlTag(xml, "awards");
-                              it.runtime = MediaHelper.extractXmlTag(xml, "runtime");
-                              it.genreList = MediaHelper.extractXmlTagList(xml, "genre");
-                              it.genres = String.join(" • ", it.genreList);
-                              it.director = String.join(", ", MediaHelper.extractXmlTagList(xml, "director"));
-                              it.collection = MediaHelper.extractSetName(xml);
-                              it.plot = MediaHelper.extractXmlTag(xml, "plot");
-                              it.actorsSummary = MediaHelper.extractActorsSummary(xml);
-                              it.tmdbId = MediaHelper.extractUniqueId(xml, "tmdb");
-                              it.imdbId = MediaHelper.extractUniqueId(xml, "imdb");
-                          }
+                          if (localNfo.exists() && localNfo.length() > 30) parseCachedNfoIntoItem(localNfo, it);
+
                           File localPoster = new File(it.folder, "poster.jpg");
-                          if (posterRemote != null && (!localPoster.exists() || localPoster.length() < 100)) {
+                          if (posterRemote != null && (!localPoster.exists() || localPoster.length() < 200)) {
                               downloadOnSession(cfg, posterRemote, localPoster, smbCtx, ftp, sftp);
                           }
 
@@ -746,10 +878,31 @@ jobs:
                   } catch (Exception ignored) {
                   } finally {
                       try { if (sftp != null) sftp.disconnect(); } catch (Exception ignored) {}
-                      try { if (sshSession != null) sshSession.disconnect(); } catch (Exception ignored) {}
-                      try { if (ftp != null) { ftp.logout(); ftp.disconnect(); } } catch (Exception ignored) {}
+                      try { if (ftp != null) ftp.disconnect(); } catch (Exception ignored) {}
                   }
                   return items;
+              }
+
+              private static void parseCachedNfoIntoItem(File localNfo, MediaHelper.MediaItem it) {
+                  String xml = MediaHelper.readText(localNfo);
+                  it.displayTitle = MediaHelper.extractXmlTag(xml, "title");
+                  it.originalTitle = MediaHelper.extractXmlTag(xml, "originaltitle");
+                  it.year = MediaHelper.extractXmlTag(xml, "year");
+                  it.rating = MediaHelper.extractXmlTag(xml, "rating");
+                  it.imdbRating = MediaHelper.extractRatingByName(xml, "imdb");
+                  it.rtRating = MediaHelper.extractRatingByName(xml, "rottentomatoes");
+                  it.metascore = MediaHelper.extractRatingByName(xml, "metacritic");
+                  it.mpaa = MediaHelper.extractXmlTag(xml, "mpaa");
+                  it.awards = MediaHelper.extractXmlTag(xml, "awards");
+                  it.runtime = MediaHelper.extractXmlTag(xml, "runtime");
+                  it.genreList = MediaHelper.extractXmlTagList(xml, "genre");
+                  it.genres = String.join(" • ", it.genreList);
+                  it.director = String.join(", ", MediaHelper.extractXmlTagList(xml, "director"));
+                  it.collection = MediaHelper.extractSetName(xml);
+                  it.plot = MediaHelper.extractXmlTag(xml, "plot");
+                  it.actorsSummary = MediaHelper.extractActorsSummary(xml);
+                  it.tmdbId = MediaHelper.extractUniqueId(xml, "tmdb");
+                  it.imdbId = MediaHelper.extractUniqueId(xml, "imdb");
               }
 
               public static List<RemoteEntry> collectRemoteVideos(NetConfig cfg, String folderPath) {
@@ -1098,7 +1251,10 @@ jobs:
               public String buildRemoteProxyUrl(String remoteVideoPath, boolean localhostOnly) {
                   try {
                       String host = localhostOnly ? "127.0.0.1" : getLocalIp();
-                      return "http://" + host + ":" + port + "/remote?path=" + URLEncoder.encode(remoteVideoPath, "UTF-8");
+                      int slash = remoteVideoPath.lastIndexOf('/');
+                      String fname = slash >= 0 ? remoteVideoPath.substring(slash + 1) : remoteVideoPath;
+                      String fEnc = URLEncoder.encode(fname, "UTF-8").replace("+", "%20");
+                      return "http://" + host + ":" + port + "/remote/" + fEnc + "?path=" + URLEncoder.encode(remoteVideoPath, "UTF-8");
                   } catch (Exception e) { return ""; }
               }
 
@@ -1129,14 +1285,15 @@ jobs:
                       String rangeHeader = null, line;
                       while ((line = in.readLine()) != null && !line.isEmpty()) if (line.toLowerCase(Locale.US).startsWith("range:")) rangeHeader = line.substring(6).trim();
 
-                      // Proxy stream for remote SMB / FTP / SFTP videos!
-                      if (path.equals("/remote") && activeNetConfig != null) {
+                      boolean isHead = "HEAD".equalsIgnoreCase(parts[0]);
+                      // Proxy stream for remote SMB / FTP / SFTP videos (supports HEAD + HTTP Range + real filename extension)!
+                      if (path.startsWith("/remote") && activeNetConfig != null) {
                           String remotePath = "";
                           for (String kv : query.split("&")) {
                               if (kv.startsWith("path=")) { remotePath = URLDecoder.decode(kv.substring(5), "UTF-8"); break; }
                           }
                           if (remotePath.isEmpty()) { sendStatus(out, "400 Bad Request", "Missing path"); return; }
-                          NetworkStorageHelper.streamRemoteToHttp(activeNetConfig, remotePath, rangeHeader, out, guessMime(remotePath));
+                          NetworkStorageHelper.streamRemoteToHttp(activeNetConfig, remotePath, rangeHeader, out, guessMime(remotePath), isHead);
                           return;
                       }
 
@@ -1745,7 +1902,7 @@ jobs:
                   header.setGravity(Gravity.CENTER_VERTICAL);
 
                   TextView appTitle = new TextView(this);
-                  appTitle.setText("🎬 KodiMM v10.3");
+                  appTitle.setText("🎬 KodiMM v10.4");
                   appTitle.setTextColor(Color.WHITE); appTitle.setTextSize(15); appTitle.setTypeface(null, Typeface.BOLD);
                   appTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                   header.addView(appTitle);
@@ -3065,15 +3222,15 @@ jobs:
           }
           EOF
 
-      - name: Build KodiMM Apex v10.3 APK
+      - name: Build KodiMM Apex v10.4 APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.3.apk
-          ls -lh KodiMM-Apex-v10.3.apk
+          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.4.apk
+          ls -lh KodiMM-Apex-v10.4.apk
 
-      - name: Upload KodiMM-Apex-v10.3.apk artifact
+      - name: Upload KodiMM-Apex-v10.4.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KodiMM-Apex-v10.3-APK
-          path: KodiMM-Apex-v10.3.apk
+          name: KodiMM-Apex-v10.4-APK
+          path: KodiMM-Apex-v10.4.apk
           retention-days: 30
