@@ -1,4 +1,4 @@
-name: Build KodiMM Apex v10.0 (Full Network Gallery + All Arabic Posters)
+name: Build KodiMM Apex v10.1 (LG TV Auto-Key SFTP + Full Gallery)
 
 on:
   workflow_dispatch:
@@ -67,8 +67,8 @@ jobs:
                   applicationId 'com.kodimm.lite'
                   minSdk 24
                   targetSdk 34
-                  versionCode 10
-                  versionName '10.0'
+                  versionCode 11
+                  versionName '10.1'
               }
 
               buildTypes {
@@ -92,7 +92,7 @@ jobs:
           dependencies {
               implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
               implementation 'commons-net:commons-net:3.11.1'
-              implementation 'com.jcraft:jsch:0.1.55'
+              implementation 'com.github.mwiede:jsch:0.2.26'
           }
           EOF
 
@@ -159,8 +159,10 @@ jobs:
           import java.io.FileOutputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
+          import java.net.HttpURLConnection;
           import java.net.InetSocketAddress;
           import java.net.Socket;
+          import java.net.URL;
           import java.nio.charset.StandardCharsets;
           import java.util.ArrayList;
           import java.util.Collections;
@@ -191,6 +193,7 @@ jobs:
                   public String basePath = "/";
                   public String moviesRemotePath = "";
                   public String tvRemotePath = "";
+                  public File keyCacheDir = null;
               }
 
               public static class RemoteEntry {
@@ -287,16 +290,77 @@ jobs:
                   return ftp;
               }
 
+              public static File fetchLgDevModeKey(String host, File saveDir) throws Exception {
+                  if (host == null || host.trim().isEmpty()) throw new Exception("أدخل IP شاشة LG أولاً");
+                  if (saveDir == null) throw new Exception("مجلد حفظ المفتاح غير متاح");
+                  saveDir.mkdirs();
+                  String urlStr = "http://" + host.trim() + ":9991/webos_rsa";
+                  HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                  conn.setConnectTimeout(6000); conn.setReadTimeout(8000); conn.setRequestMethod("GET");
+                  try {
+                      int code = conn.getResponseCode();
+                      if (code != 200) throw new Exception("HTTP " + code);
+                      File out = new File(saveDir, "lg_webos_rsa_" + host.trim().replaceAll("[^0-9a-zA-Z]", "_"));
+                      try (InputStream in = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(out)) {
+                          byte[] buf = new byte[8192]; int n;
+                          while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                      }
+                      String txt = MediaHelper.readText(out);
+                      if (!txt.contains("PRIVATE KEY")) {
+                          out.delete();
+                          throw new Exception("الملف المستلم ليس مفتاح SSH صالحاً");
+                      }
+                      return out;
+                  } finally { conn.disconnect(); }
+              }
+
               private static Session openSshSession(NetConfig cfg) throws Exception {
                   JSch jsch = new JSch();
-                  if (cfg.keyPath != null && !cfg.keyPath.trim().isEmpty()) {
-                      File kf = new File(cfg.keyPath.trim());
-                      if (kf.exists()) jsch.addIdentity(kf.getAbsolutePath());
-                  }
                   String u = (cfg.user == null || cfg.user.trim().isEmpty()) ? "prisoner" : cfg.user.trim();
-                  Session session = jsch.getSession(u, cfg.host.trim(), cfg.port > 0 ? cfg.port : 9922);
-                  if (cfg.pass != null && !cfg.pass.isEmpty()) session.setPassword(cfg.pass);
+                  int port = cfg.port > 0 ? cfg.port : 9922;
+                  String pass = cfg.pass == null ? "" : cfg.pass.trim();
+
+                  File kf = null;
+                  if (cfg.keyPath != null && !cfg.keyPath.trim().isEmpty()) {
+                      File cand = new File(cfg.keyPath.trim());
+                      if (cand.exists() && cand.length() > 100) kf = cand;
+                  }
+                  // Auto-load or auto-download LG webOS Developer Mode key (http://TV_IP:9991/webos_rsa)
+                  if (kf == null && (port == 9922 || "prisoner".equalsIgnoreCase(u)) && cfg.keyCacheDir != null) {
+                      File cached = new File(cfg.keyCacheDir, "lg_webos_rsa_" + cfg.host.trim().replaceAll("[^0-9a-zA-Z]", "_"));
+                      if (cached.exists() && cached.length() > 100) {
+                          kf = cached;
+                      } else {
+                          try {
+                              kf = fetchLgDevModeKey(cfg.host.trim(), cfg.keyCacheDir);
+                          } catch (Exception ex) {
+                              throw new Exception("فشل جلب مفتاح شاشة LG (webos_rsa): افتح تطبيق Developer Mode على الشاشة وفعّل خيار (Key Server) ثم اضغط اتصال مرة أخرى");
+                          }
+                      }
+                  }
+
+                  boolean usedKey = false;
+                  if (kf != null && kf.exists()) {
+                      try {
+                          if (!pass.isEmpty()) jsch.addIdentity(kf.getAbsolutePath(), pass);
+                          else jsch.addIdentity(kf.getAbsolutePath());
+                          usedKey = true;
+                      } catch (Exception e1) {
+                          try {
+                              jsch.addIdentity(kf.getAbsolutePath());
+                              usedKey = true;
+                          } catch (Exception e2) {
+                              throw new Exception("كلمة Passphrase غير صحيحة لفتح مفتاح شاشة LG — تأكد من الأحرف الكبيرة (مثال: D1D045)");
+                          }
+                      }
+                  }
+
+                  Session session = jsch.getSession(u, cfg.host.trim(), port);
+                  if (!usedKey && !pass.isEmpty()) session.setPassword(pass);
                   session.setConfig("StrictHostKeyChecking", "no");
+                  session.setConfig("PreferredAuthentications", "publickey,password,keyboard-interactive");
+                  session.setConfig("PubkeyAcceptedAlgorithms", "+ssh-rsa,rsa-sha2-256,rsa-sha2-512");
+                  session.setConfig("server_host_key", "+ssh-rsa");
                   session.connect(10000);
                   return session;
               }
@@ -1612,7 +1676,7 @@ jobs:
                   header.setGravity(Gravity.CENTER_VERTICAL);
 
                   TextView appTitle = new TextView(this);
-                  appTitle.setText("🎬 KodiMM v10");
+                  appTitle.setText("🎬 KodiMM v10.1");
                   appTitle.setTextColor(Color.WHITE); appTitle.setTextSize(15); appTitle.setTypeface(null, Typeface.BOLD);
                   appTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                   header.addView(appTitle);
@@ -1739,7 +1803,30 @@ jobs:
 
                   LinearLayout.LayoutParams fullLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT); fullLp.setMargins(0, dp(6), 0, 0);
                   etNetPath = makeInput("المسار على الفلاشة (مثال / أو /Movies)"); etNetPath.setLayoutParams(fullLp); connCard.addView(etNetPath);
-                  etNetKey = makeInput("مسار مفتاح SSH لـ LG Dev Mode (اختياري)"); etNetKey.setLayoutParams(fullLp); connCard.addView(etNetKey);
+                  etNetKey = makeInput("مسار مفتاح SSH لـ LG Dev Mode (يُجلب تلقائياً عند تفعيل Key Server)"); etNetKey.setLayoutParams(fullLp); connCard.addView(etNetKey);
+                  Button bFetchLgKey = makeBigBtn("🔑 جلب مفتاح شاشة LG تلقائياً (Key Server)", "#7C3AED");
+                  bFetchLgKey.setOnClickListener(v -> {
+                      String h = etNetHost.getText().toString().trim();
+                      if (h.isEmpty()) { Toast.makeText(this, "أدخل IP شاشة LG أولاً", Toast.LENGTH_SHORT).show(); return; }
+                      Toast.makeText(this, "جاري جلب مفتاح webos_rsa من الشاشة...", Toast.LENGTH_SHORT).show();
+                      new Thread(() -> {
+                          try {
+                              File kf = NetworkStorageHelper.fetchLgDevModeKey(h, getFilesDir());
+                              runOnUiThread(() -> {
+                                  etNetKey.setText(kf.getAbsolutePath());
+                                  savePrefs();
+                                  appendNetLog("🔑 تم جلب مفتاح شاشة LG بنجاح: " + kf.getName());
+                                  Toast.makeText(this, "✅ تم جلب مفتاح شاشة LG! اضغط اتصال الآن", Toast.LENGTH_LONG).show();
+                              });
+                          } catch (Exception e) {
+                              runOnUiThread(() -> {
+                                  appendNetLog("❌ فشل جلب مفتاح LG: " + e.getMessage());
+                                  Toast.makeText(this, "❌ افتح تطبيق Developer Mode على شاشة LG وفعّل (Key Server) ثم حاول تاني", Toast.LENGTH_LONG).show();
+                              });
+                          }
+                      }).start();
+                  });
+                  connCard.addView(bFetchLgKey);
 
                   Button bConnect = makeBigBtn("📂 اتصال واستعراض ملفات الفلاشة الآن", "#10B981");
                   bConnect.setOnClickListener(v -> { savePrefs(); loadRemoteDir(etNetPath.getText().toString().trim()); });
@@ -1805,6 +1892,7 @@ jobs:
                   c.user = etNetUser.getText().toString().trim(); c.pass = etNetPass.getText().toString();
                   c.keyPath = etNetKey.getText().toString().trim(); c.basePath = etNetPath.getText().toString().trim();
                   c.moviesRemotePath = netMoviesPath; c.tvRemotePath = netTvPath;
+                  c.keyCacheDir = getFilesDir();
                   return c;
               }
 
@@ -2858,15 +2946,15 @@ jobs:
           }
           EOF
 
-      - name: Build KodiMM Apex v10.0 APK
+      - name: Build KodiMM Apex v10.1 APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.apk
-          ls -lh KodiMM-Apex-v10.apk
+          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.1.apk
+          ls -lh KodiMM-Apex-v10.1.apk
 
-      - name: Upload KodiMM-Apex-v10.apk artifact
+      - name: Upload KodiMM-Apex-v10.1.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KodiMM-Apex-v10-APK
-          path: KodiMM-Apex-v10.apk
+          name: KodiMM-Apex-v10.1-APK
+          path: KodiMM-Apex-v10.1.apk
           retention-days: 30
