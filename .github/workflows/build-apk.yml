@@ -1,4 +1,4 @@
-name: Build KodiMM Apex v9.0 (Unified Network Movies/TV + Direct Mobile Stream)
+name: Build KodiMM Apex v10.0 (Full Network Gallery + All Arabic Posters)
 
 on:
   workflow_dispatch:
@@ -67,8 +67,8 @@ jobs:
                   applicationId 'com.kodimm.lite'
                   minSdk 24
                   targetSdk 34
-                  versionCode 9
-                  versionName '9.0'
+                  versionCode 10
+                  versionName '10.0'
               }
 
               buildTypes {
@@ -521,6 +521,7 @@ jobs:
                               it.remoteName = e.name;
                               it.sizeBytes = e.size;
                               it.folder = new File(cacheRoot, "net_" + Math.abs(e.fullPath.hashCode()));
+                              it.folder.mkdirs();
                               String[] ny = MediaHelper.cleanNameAndYear(MediaHelper.stripExt(e.name));
                               it.displayTitle = ny[0].isEmpty() ? MediaHelper.stripExt(e.name) : ny[0];
                               if (ny[1] != null) it.year = ny[1];
@@ -696,6 +697,46 @@ jobs:
                       return uploaded;
                   } finally { MediaHelper.deleteRecursive(tempDir); }
               }
+
+              public static int scrapeAndUploadRemoteFolderById(NetConfig cfg, String remoteFolderPath, String remoteName, boolean isMovie, int tmdbId, File cacheDir, MediaHelper.ScrapeOptions opt, MediaHelper.Logger logger) throws Exception {
+                  List<RemoteEntry> children = listDirectory(cfg, remoteFolderPath);
+                  String mainVideoName = null; long maxVidSize = -1; boolean hasSrt = false;
+                  for (RemoteEntry c : children) {
+                      if (c.isDir) continue;
+                      String nl = c.name.toLowerCase(Locale.US);
+                      if (nl.endsWith(".srt")) hasSrt = true;
+                      else if (isVideoName(c.name) && c.size > maxVidSize) { maxVidSize = c.size; mainVideoName = c.name; }
+                  }
+                  File tempDir = new File(cacheDir, "net_scrape_id_" + System.currentTimeMillis());
+                  tempDir.mkdirs();
+                  try {
+                      String dummyVidName = mainVideoName != null ? mainVideoName : (remoteName + ".mkv");
+                      File dummyVid = new File(tempDir, dummyVidName); MediaHelper.writeText(dummyVid, "x");
+                      MediaHelper.ScrapeOptions localOpt = new MediaHelper.ScrapeOptions();
+                      localOpt.apiKey = opt.apiKey; localOpt.omdbKey = opt.omdbKey; localOpt.fanartKey = opt.fanartKey;
+                      localOpt.subdlKey = opt.subdlKey; localOpt.opensubKey = opt.opensubKey;
+                      localOpt.lang = opt.lang; localOpt.posterSize = opt.posterSize; localOpt.fanartSize = opt.fanartSize;
+                      localOpt.dlPoster = opt.dlPoster; localOpt.dlFanart = opt.dlFanart; localOpt.dlLogo = opt.dlLogo;
+                      localOpt.dlExtraFanartTv = opt.dlExtraFanartTv; localOpt.dlLandscape = opt.dlLandscape;
+                      localOpt.dlSeasonPosters = opt.dlSeasonPosters; localOpt.dlEpisodeThumbs = false;
+                      localOpt.autoDownloadSub = opt.autoDownloadSub && !hasSrt; localOpt.autoRename = false; localOpt.force = true;
+
+                      if (isMovie) MediaHelper.scrapeMovieById(tempDir, tmdbId, localOpt, logger);
+                      else MediaHelper.scrapeTvById(tempDir, tmdbId, localOpt, logger);
+                      dummyVid.delete();
+
+                      File[] generated = tempDir.listFiles(); int uploaded = 0;
+                      if (generated != null) {
+                          for (File gf : generated) {
+                              if (!gf.isFile() || gf.length() < 20) continue;
+                              uploadFile(cfg, gf, remoteFolderPath, gf.getName());
+                              uploaded++;
+                              if (logger != null) logger.log("  ⬆️ رفع للفلاشة: " + gf.getName());
+                          }
+                      }
+                      return uploaded;
+                  } finally { MediaHelper.deleteRecursive(tempDir); }
+              }
           }
           EOF
 
@@ -732,7 +773,7 @@ jobs:
 
               private static JSONObject httpGetJson(String urlStr, Map<String, String> headers) throws Exception {
                   HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                  conn.setConnectTimeout(15000); conn.setReadTimeout(20000); conn.setRequestMethod("GET"); conn.setRequestProperty("User-Agent", "KodiMMApex/9.0");
+                  conn.setConnectTimeout(15000); conn.setReadTimeout(20000); conn.setRequestMethod("GET"); conn.setRequestProperty("User-Agent", "KodiMMApex/10.0");
                   if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) conn.setRequestProperty(e.getKey(), e.getValue());
                   if (conn.getResponseCode() != 200) throw new Exception("HTTP " + conn.getResponseCode());
                   try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) { StringBuilder sb = new StringBuilder(); String line; while ((line = br.readLine()) != null) sb.append(line); return new JSONObject(sb.toString()); }
@@ -810,7 +851,7 @@ jobs:
               public static boolean downloadAndExtractSubDL(String zipUrl, File targetSrt) {
                   try {
                       HttpURLConnection conn = (HttpURLConnection) new URL(zipUrl).openConnection();
-                      conn.setConnectTimeout(15000); conn.setReadTimeout(30000); conn.setRequestProperty("User-Agent", "KodiMMApex/9.0");
+                      conn.setConnectTimeout(15000); conn.setReadTimeout(30000); conn.setRequestProperty("User-Agent", "KodiMMApex/10.0");
                       if (conn.getResponseCode() != 200) return false;
                       byte[] bestSrtBytes = null;
                       try (ZipInputStream zis = new ZipInputStream(conn.getInputStream())) {
@@ -1480,8 +1521,11 @@ jobs:
           import java.util.Map;
           import java.util.Random;
           import java.util.Set;
+          import java.util.LinkedHashSet;
           import java.util.TreeMap;
           import java.util.TreeSet;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
 
           public class MainActivity extends Activity {
 
@@ -1568,7 +1612,7 @@ jobs:
                   header.setGravity(Gravity.CENTER_VERTICAL);
 
                   TextView appTitle = new TextView(this);
-                  appTitle.setText("🎬 KodiMM v9");
+                  appTitle.setText("🎬 KodiMM v10");
                   appTitle.setTextColor(Color.WHITE); appTitle.setTextSize(15); appTitle.setTypeface(null, Typeface.BOLD);
                   appTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                   header.addView(appTitle);
@@ -2344,13 +2388,12 @@ jobs:
                   });
                   box.addView(bAuto);
 
-                  if (!it.isRemote) {
-                      Button bSub = makeBigBtn("💬 تحميل ترجمة عربية مباشرة (SubDL + OpenSubtitles)", "#0284C7"); bSub.setOnClickListener(v -> showDirectSubtitleDownloader(it)); box.addView(bSub);
-                      LinearLayout rA = new LinearLayout(this); rA.setOrientation(LinearLayout.HORIZONTAL);
-                      Button bSrch = makeBigBtn("🔍 بحث يدوي", "#2563EB"); bSrch.setLayoutParams(hLp); bSrch.setOnClickListener(v -> { dlg.dismiss(); showManualSearchDialog(it); });
-                      Button bArt = makeBigBtn("🖼 معرض الصور", "#7C3AED"); bArt.setLayoutParams(hLp); bArt.setOnClickListener(v -> { dlg.dismiss(); showArtworkTypePicker(it); });
-                      rA.addView(bSrch); rA.addView(bArt); box.addView(rA);
-                  }
+                  Button bSub = makeBigBtn(it.isRemote ? "💬 تحميل ورفع ترجمة عربية للفلاشة (SubDL + OpenSubtitles)" : "💬 تحميل ترجمة عربية مباشرة (SubDL + OpenSubtitles)", "#0284C7");
+                  bSub.setOnClickListener(v -> showDirectSubtitleDownloader(it)); box.addView(bSub);
+                  LinearLayout rA = new LinearLayout(this); rA.setOrientation(LinearLayout.HORIZONTAL);
+                  Button bSrch = makeBigBtn("🔍 بحث يدوي", "#2563EB"); bSrch.setLayoutParams(hLp); bSrch.setOnClickListener(v -> { dlg.dismiss(); showManualSearchDialog(it); });
+                  Button bArt = makeBigBtn("🖼 معرض الصور", "#7C3AED"); bArt.setLayoutParams(hLp); bArt.setOnClickListener(v -> { dlg.dismiss(); showArtworkTypePicker(it); });
+                  rA.addView(bSrch); rA.addView(bArt); box.addView(rA);
                   dlg.show();
               }
 
@@ -2377,6 +2420,7 @@ jobs:
 
               private void showDirectSubtitleDownloader(MediaHelper.MediaItem it) {
                   MediaHelper.ScrapeOptions opt = buildOptions(); String qTitle = !it.originalTitle.isEmpty() ? it.originalTitle : it.displayTitle;
+                  Toast.makeText(this, "جاري البحث عن ترجمة عربية...", Toast.LENGTH_SHORT).show();
                   new Thread(() -> {
                       List<ExtraApisHelper.SubEntry> all = ExtraApisHelper.searchSubDL(it.imdbId, qTitle, it.year, it.isMovie, opt.subdlKey);
                       all.addAll(ExtraApisHelper.searchOpenSubtitles(it.imdbId, qTitle, opt.opensubKey));
@@ -2384,7 +2428,34 @@ jobs:
                       String[] labels = new String[all.size()]; for (int i = 0; i < all.size(); i++) labels[i] = "[" + all.get(i).source + "] " + all.get(i).name;
                       runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("💬 اختر الترجمة:").setItems(labels, (d, w) -> {
                           ExtraApisHelper.SubEntry p = all.get(w);
-                          if ("SubDL".equals(p.source)) new Thread(() -> { File dest = new File(it.folder, (it.mainVideo != null ? MediaHelper.stripExt(it.mainVideo.getName()) : it.folder.getName()) + ".ar.srt"); boolean ok = ExtraApisHelper.downloadAndExtractSubDL(p.downloadUrl, dest); runOnUiThread(() -> { Toast.makeText(this, ok ? "✅ تم الحفظ" : "فشل", Toast.LENGTH_LONG).show(); refreshAllLibraries(); }); }).start();
+                          if ("SubDL".equals(p.source)) {
+                              Toast.makeText(this, it.isRemote ? "جاري التحميل والرفع للفلاشة..." : "جاري تحميل الترجمة...", Toast.LENGTH_SHORT).show();
+                              new Thread(() -> {
+                                  try {
+                                      it.folder.mkdirs();
+                                      String baseName;
+                                      if (it.isRemote) {
+                                          String rv = it.remoteVideoPath != null && !it.remoteVideoPath.isEmpty() ? it.remoteVideoPath : it.remoteName;
+                                          int slash = rv.lastIndexOf('/');
+                                          String fn = slash >= 0 ? rv.substring(slash + 1) : rv;
+                                          baseName = MediaHelper.stripExt(fn);
+                                      } else {
+                                          baseName = it.mainVideo != null ? MediaHelper.stripExt(it.mainVideo.getName()) : it.folder.getName();
+                                      }
+                                      String srtName = baseName + ".ar.srt";
+                                      File dest = new File(it.folder, srtName);
+                                      boolean ok = ExtraApisHelper.downloadAndExtractSubDL(p.downloadUrl, dest);
+                                      if (ok && it.isRemote) {
+                                          NetworkStorageHelper.uploadFile(buildNetConfig(), dest, it.remoteFolderPath, srtName);
+                                      }
+                                      runOnUiThread(() -> { Toast.makeText(this, ok ? (it.isRemote ? "✅ تم حفظ ورفع الترجمة للفلاشة!" : "✅ تم حفظ الترجمة!") : "فشل تحميل الترجمة", Toast.LENGTH_LONG).show(); refreshAllLibraries(); });
+                                  } catch (Exception e) {
+                                      runOnUiThread(() -> Toast.makeText(this, "خطأ: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                                  }
+                              }).start();
+                          } else if (p.downloadUrl != null && !p.downloadUrl.isEmpty()) {
+                              startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(p.downloadUrl)));
+                          }
                       }).setNegativeButton("إلغاء", null).show());
                   }).start();
               }
@@ -2409,31 +2480,338 @@ jobs:
               }
 
               private void openTrailer(MediaHelper.MediaItem it) { MediaHelper.ScrapeOptions opt = buildOptions(); if (!it.tmdbId.isEmpty()) new Thread(() -> { String k = MediaHelper.fetchYoutubeTrailerKey(it.isMovie, it.tmdbId, opt.apiKey); runOnUiThread(() -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse((k != null && !k.isEmpty()) ? "https://www.youtube.com/watch?v=" + k : "https://www.youtube.com/results?search_query=" + Uri.encode(it.displayTitle + " trailer"))))); }).start(); else startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(it.displayTitle + " trailer")))); }
-              private void showArtworkTypePicker(MediaHelper.MediaItem it) { if (it.tmdbId.isEmpty()) return; new AlertDialog.Builder(this).setTitle("تغيير الصور").setItems(new String[]{"🖼 بوستر", "🌄 خلفية", "✨ لوجو"}, (d, w) -> openTmdbArtworkGallery(it, w)).show(); }
+              private static class ArtOption {
+                  String thumbUrl, fullUrl, lang, source, resolution;
+                  double score;
+                  ArtOption(String thumbUrl, String fullUrl, String lang, String source, String resolution, double score) {
+                      this.thumbUrl = thumbUrl; this.fullUrl = fullUrl;
+                      this.lang = (lang == null || lang.isEmpty() || "null".equalsIgnoreCase(lang) || "00".equals(lang)) ? "none" : lang.toLowerCase(Locale.US);
+                      this.source = source; this.resolution = resolution; this.score = score;
+                  }
+              }
+
+              private void showArtworkTypePicker(MediaHelper.MediaItem it) {
+                  new AlertDialog.Builder(this)
+                      .setTitle(it.isRemote ? "🖼 معرض الصور (حفظ مباشر على الفلاشة)" : "🖼 معرض الصور")
+                      .setItems(new String[]{"🖼 بوستر (poster.jpg)", "🌄 خلفية (fanart.jpg)", "✨ لوجو شفاف (clearlogo.png)", "🎨 ClearArt (clearart.png)", "🏷️ بانر (banner.jpg)"}, (d, w) -> openTmdbArtworkGallery(it, w))
+                      .setNegativeButton("إلغاء", null)
+                      .show();
+              }
+
+              private int langPriority(String lang) {
+                  if ("ar".equals(lang)) return 0;
+                  if ("none".equals(lang)) return 1;
+                  if ("en".equals(lang)) return 2;
+                  return 3;
+              }
+
+              private String langBadge(String lang) {
+                  if ("ar".equals(lang)) return "🇸🇦 عربي";
+                  if ("en".equals(lang)) return "🇺🇸 EN";
+                  if ("none".equals(lang)) return "🖼 بدون نص";
+                  return "🌐 " + lang.toUpperCase(Locale.US);
+              }
+
               private void openTmdbArtworkGallery(MediaHelper.MediaItem it, int artType) {
                   MediaHelper.ScrapeOptions opt = buildOptions();
+                  Toast.makeText(this, "جاري جلب كل الصور (عربي + إنجليزي + بدون نص + Fanart.tv)...", Toast.LENGTH_SHORT).show();
                   new Thread(() -> {
                       try {
-                          JSONArray arr = MediaHelper.tmdbGet((it.isMovie ? "/movie/" : "/tv/") + it.tmdbId + "/images", opt.apiKey, "").optJSONArray(artType == 0 ? "posters" : (artType == 1 ? "backdrops" : "logos"));
-                          if (arr == null || arr.length() == 0) return;
-                          int max = Math.min(10, arr.length()); List<String> paths = new ArrayList<>(); List<Bitmap> thumbs = new ArrayList<>();
-                          for (int i = 0; i < max; i++) { String fp = arr.getJSONObject(i).optString("file_path", ""); if (!fp.isEmpty()) { paths.add(fp); thumbs.add(downloadBitmap(MediaHelper.TMDB_IMG + "/w300" + fp)); } }
-                          runOnUiThread(() -> {
-                              HorizontalScrollView hsv = new HorizontalScrollView(this); hsv.setBackgroundColor(Color.parseColor("#070B14")); LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); row.setPadding(dp(12), dp(14), dp(12), dp(14)); hsv.addView(row);
-                              AlertDialog gDlg = new AlertDialog.Builder(this).setTitle("اختر صورة").setView(hsv).setNegativeButton("إلغاء", null).create();
-                              for (int i = 0; i < paths.size(); i++) { final String fp = paths.get(i); ImageView iv = new ImageView(this); LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(artType == 0 ? dp(110) : dp(190), artType == 0 ? dp(165) : dp(115)); lp.setMargins(dp(6), 0, dp(6), 0); iv.setLayoutParams(lp); iv.setScaleType(ImageView.ScaleType.CENTER_CROP); if (thumbs.get(i) != null) iv.setImageBitmap(thumbs.get(i)); iv.setOnClickListener(v -> { gDlg.dismiss(); String sz = artType == 0 ? opt.posterSize : (artType == 1 ? opt.fanartSize : "original"), fn = artType == 0 ? "poster.jpg" : (artType == 1 ? "fanart.jpg" : "clearlogo.png"); new Thread(() -> { MediaHelper.downloadFile(MediaHelper.TMDB_IMG + "/" + sz + fp, new File(it.folder, fn)); runOnUiThread(this::refreshAllLibraries); }).start(); }); row.addView(iv); }
-                              gDlg.show();
+                          String resolvedTmdbId = it.tmdbId;
+                          if (resolvedTmdbId == null || resolvedTmdbId.trim().isEmpty()) {
+                              String[] ny = MediaHelper.cleanNameAndYear(it.isRemote ? it.remoteName : it.folder.getName());
+                              String q = !it.originalTitle.isEmpty() ? it.originalTitle : (!ny[0].isEmpty() ? ny[0] : it.displayTitle);
+                              JSONArray sr = MediaHelper.searchTmdb(it.isMovie, q, it.year.isEmpty() ? ny[1] : it.year, opt.apiKey, opt.lang);
+                              if (sr != null && sr.length() > 0) resolvedTmdbId = String.valueOf(sr.getJSONObject(0).getInt("id"));
+                          }
+                          if (resolvedTmdbId == null || resolvedTmdbId.trim().isEmpty()) {
+                              runOnUiThread(() -> Toast.makeText(this, "لم يتم العثور على معرّف TMDB — استخدم 🔍 بحث يدوي أولاً", Toast.LENGTH_LONG).show());
+                              return;
+                          }
+                          final int tmdbNumId = Integer.parseInt(resolvedTmdbId.trim());
+                          List<ArtOption> allArts = new ArrayList<>();
+                          Set<String> seenUrls = new LinkedHashSet<>();
+
+                          String sz = artType == 0 ? opt.posterSize : (artType == 1 ? opt.fanartSize : "original");
+                          String tmdbField = artType == 0 ? "posters" : (artType == 1 ? "backdrops" : (artType == 2 ? "logos" : null));
+
+                          // 1. Fetch ALL images from TMDB across EVERY language (no 10-item cap!)
+                          if (tmdbField != null) {
+                              // Also check primary Arabic poster/backdrop from /movie/{id}?language=ar-SA so it is NEVER missed
+                              if (artType == 0 || artType == 1) {
+                                  try {
+                                      JSONObject arDetail = MediaHelper.tmdbGet((it.isMovie ? "/movie/" : "/tv/") + tmdbNumId, opt.apiKey, "language=ar-SA");
+                                      String fpAr = arDetail.optString(artType == 0 ? "poster_path" : "backdrop_path", "");
+                                      if (!fpAr.isEmpty()) {
+                                          String fullU = MediaHelper.TMDB_IMG + "/" + sz + fpAr;
+                                          if (seenUrls.add(fullU)) {
+                                              allArts.add(new ArtOption(MediaHelper.TMDB_IMG + "/w342" + fpAr, fullU, "ar", "TMDB", "HD", 9999));
+                                          }
+                                      }
+                                  } catch (Exception ignored) {}
+                              }
+                              JSONObject imgObj = MediaHelper.tmdbGet((it.isMovie ? "/movie/" : "/tv/") + tmdbNumId + "/images", opt.apiKey, "");
+                              JSONArray arr = imgObj.optJSONArray(tmdbField);
+                              if (arr != null) {
+                                  for (int i = 0; i < arr.length(); i++) {
+                                      JSONObject o = arr.optJSONObject(i); if (o == null) continue;
+                                      String fp = o.optString("file_path", ""); if (fp.isEmpty()) continue;
+                                      String fullU = MediaHelper.TMDB_IMG + "/" + sz + fp;
+                                      if (!seenUrls.add(fullU)) continue;
+                                      String iso = o.isNull("iso_639_1") ? "none" : o.optString("iso_639_1", "none");
+                                      int w = o.optInt("width", 0), h = o.optInt("height", 0);
+                                      String resStr = (w > 0 && h > 0) ? (w + "×" + h) : "";
+                                      double sc = o.optDouble("vote_average", 0) * 10 + o.optInt("vote_count", 0);
+                                      allArts.add(new ArtOption(MediaHelper.TMDB_IMG + "/w342" + fp, fullU, iso, "TMDB", resStr, sc));
+                                  }
+                              }
+                          }
+
+                          // 2. Also fetch images from Fanart.tv (Posters, Fanart, HD Logos, ClearArt, Banners)
+                          try {
+                              JSONObject ftv = null;
+                              if (it.isMovie) {
+                                  ftv = ExtraApisHelper.fetchFanartMovie(tmdbNumId, opt.fanartKey);
+                              } else {
+                                  JSONObject ext = MediaHelper.tmdbGet("/tv/" + tmdbNumId + "/external_ids", opt.apiKey, "");
+                                  int tvdbId = ext.optInt("tvdb_id", 0);
+                                  if (tvdbId > 0) ftv = ExtraApisHelper.fetchFanartTv(tvdbId, opt.fanartKey);
+                              }
+                              if (ftv != null) {
+                                  String[] fKeys;
+                                  if (artType == 0) fKeys = it.isMovie ? new String[]{"movieposter"} : new String[]{"tvposter"};
+                                  else if (artType == 1) fKeys = it.isMovie ? new String[]{"moviebackground"} : new String[]{"showbackground"};
+                                  else if (artType == 2) fKeys = it.isMovie ? new String[]{"hdmovielogo", "movielogo"} : new String[]{"hdtvlogo", "clearlogo"};
+                                  else if (artType == 3) fKeys = it.isMovie ? new String[]{"hdmovieclearart", "movieart"} : new String[]{"hdclearart", "clearart"};
+                                  else fKeys = it.isMovie ? new String[]{"moviebanner"} : new String[]{"tvbanner"};
+                                  for (String fk : fKeys) {
+                                      JSONArray fa = ftv.optJSONArray(fk); if (fa == null) continue;
+                                      for (int i = 0; i < fa.length(); i++) {
+                                          JSONObject o = fa.optJSONObject(i); if (o == null) continue;
+                                          String u = o.optString("url", ""); if (u.isEmpty() || !seenUrls.add(u)) continue;
+                                          String lang = o.optString("lang", "none");
+                                          double likes = 0; try { likes = Double.parseDouble(o.optString("likes", "0")); } catch (Exception ignored) {}
+                                          String previewU = u.replace("/fanart/", "/preview/");
+                                          allArts.add(new ArtOption(previewU, u, lang, "Fanart.tv", "HD", likes));
+                                      }
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+
+                          if (allArts.isEmpty()) {
+                              runOnUiThread(() -> Toast.makeText(this, "لا توجد صور متاحة لهذا النوع", Toast.LENGTH_LONG).show());
+                              return;
+                          }
+
+                          // Sort: Arabic first -> Textless -> English -> Others, then by score descending
+                          Collections.sort(allArts, (a, b) -> {
+                              int pa = langPriority(a.lang), pb = langPriority(b.lang);
+                              if (pa != pb) return Integer.compare(pa, pb);
+                              return Double.compare(b.score, a.score);
                           });
-                      } catch (Exception ignored) {}
+
+                          int arCnt = 0, enCnt = 0, noneCnt = 0, ftvCnt = 0, otherCnt = 0;
+                          for (ArtOption a : allArts) {
+                              if ("ar".equals(a.lang)) arCnt++;
+                              else if ("en".equals(a.lang)) enCnt++;
+                              else if ("none".equals(a.lang)) noneCnt++;
+                              else otherCnt++;
+                              if ("Fanart.tv".equals(a.source)) ftvCnt++;
+                          }
+                          final int fAr = arCnt, fEn = enCnt, fNone = noneCnt, fFtv = ftvCnt, fOther = otherCnt;
+                          final String targetFn = artType == 0 ? "poster.jpg" : (artType == 1 ? "fanart.jpg" : (artType == 2 ? "clearlogo.png" : (artType == 3 ? "clearart.png" : "banner.jpg")));
+
+                          runOnUiThread(() -> showFullArtworkGalleryDialog(it, artType, targetFn, allArts, fAr, fEn, fNone, fFtv, fOther));
+                      } catch (Exception e) {
+                          runOnUiThread(() -> Toast.makeText(this, "خطأ في جلب الصور: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                      }
                   }).start();
               }
-              private Bitmap downloadBitmap(String u) { try { HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection(); try (InputStream in = c.getInputStream()) { return BitmapFactory.decodeStream(in); } finally { c.disconnect(); } } catch (Exception e) { return null; } }
+
+              private void showFullArtworkGalleryDialog(MediaHelper.MediaItem it, int artType, String targetFn, List<ArtOption> allArts, int arCnt, int enCnt, int noneCnt, int ftvCnt, int otherCnt) {
+                  ExecutorService thumbPool = Executors.newFixedThreadPool(4);
+                  LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.parseColor("#070B14")); root.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                  TextView tvInfo = new TextView(this);
+                  tvInfo.setText("إجمالي الصور المتاحة: " + allArts.size() + (arCnt > 0 ? "  •  🇸🇦 عربي: " + arCnt : "  •  لا يوجد بوستر عربي مسجل") + (it.isRemote ? "\n🌐 سيتم الرفع مباشرة لفلاشة الشبكة" : ""));
+                  tvInfo.setTextColor(arCnt > 0 ? Color.parseColor("#4ADE80") : Color.parseColor("#94A3B8"));
+                  tvInfo.setTextSize(12); tvInfo.setPadding(dp(6), dp(4), dp(6), dp(8));
+                  root.addView(tvInfo);
+
+                  HorizontalScrollView filterScroll = new HorizontalScrollView(this); filterScroll.setHorizontalScrollBarEnabled(false);
+                  LinearLayout filterRow = new LinearLayout(this); filterRow.setOrientation(LinearLayout.HORIZONTAL); filterRow.setPadding(0, 0, 0, dp(8));
+                  filterScroll.addView(filterRow); root.addView(filterScroll);
+
+                  ScrollView gridScroll = new ScrollView(this);
+                  gridScroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(430)));
+                  LinearLayout gridContainer = new LinearLayout(this); gridContainer.setOrientation(LinearLayout.VERTICAL);
+                  gridScroll.addView(gridContainer); root.addView(gridScroll);
+
+                  AlertDialog gDlg = new AlertDialog.Builder(this).setTitle("🖼 اختر الصورة (" + targetFn + ")").setView(root).setNegativeButton("إغلاق", null).create();
+                  gDlg.setOnDismissListener(d -> thumbPool.shutdownNow());
+
+                  final String[] activeFilter = { arCnt > 0 ? "ALL" : "ALL" };
+                  final Runnable[] renderRef = new Runnable[1];
+
+                  String[][] filterDefs = new String[][]{
+                      {"ALL", "الكل (" + allArts.size() + ")"},
+                      {"AR", "🇸🇦 عربي (" + arCnt + ")"},
+                      {"NONE", "🖼 بدون نص (" + noneCnt + ")"},
+                      {"EN", "🇺🇸 إنجليزي (" + enCnt + ")"},
+                      {"FTV", "✨ Fanart.tv (" + ftvCnt + ")"},
+                      {"OTHER", "🌐 أخرى (" + otherCnt + ")"}
+                  };
+
+                  renderRef[0] = () -> {
+                      filterRow.removeAllViews();
+                      for (String[] fd : filterDefs) {
+                          boolean sel = activeFilter[0].equals(fd[0]);
+                          TextView chip = new TextView(this); chip.setText(fd[1]); chip.setTextColor(Color.WHITE); chip.setTextSize(11); chip.setTypeface(null, sel ? Typeface.BOLD : Typeface.NORMAL);
+                          chip.setPadding(dp(11), dp(6), dp(11), dp(6));
+                          chip.setBackground(makeRounded(sel ? ("AR".equals(fd[0]) ? "#16A34A" : accent()) : "#1E293B", 20));
+                          LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); clp.setMargins(dp(3), 0, dp(3), 0); chip.setLayoutParams(clp);
+                          chip.setOnClickListener(v -> { activeFilter[0] = fd[0]; renderRef[0].run(); });
+                          filterRow.addView(chip);
+                      }
+
+                      gridContainer.removeAllViews();
+                      List<ArtOption> filtered = new ArrayList<>();
+                      for (ArtOption a : allArts) {
+                          if ("ALL".equals(activeFilter[0])) filtered.add(a);
+                          else if ("AR".equals(activeFilter[0]) && "ar".equals(a.lang)) filtered.add(a);
+                          else if ("NONE".equals(activeFilter[0]) && "none".equals(a.lang)) filtered.add(a);
+                          else if ("EN".equals(activeFilter[0]) && "en".equals(a.lang)) filtered.add(a);
+                          else if ("FTV".equals(activeFilter[0]) && "Fanart.tv".equals(a.source)) filtered.add(a);
+                          else if ("OTHER".equals(activeFilter[0]) && !"ar".equals(a.lang) && !"en".equals(a.lang) && !"none".equals(a.lang)) filtered.add(a);
+                      }
+
+                      if (filtered.isEmpty()) {
+                          TextView emp = new TextView(this); emp.setText("لا توجد صور في هذا الفلتر"); emp.setTextColor(Color.parseColor("#64748B")); emp.setGravity(Gravity.CENTER); emp.setPadding(0, dp(40), 0, dp(40));
+                          gridContainer.addView(emp); return;
+                      }
+
+                      int cols = (artType == 0) ? 3 : 2;
+                      int imgH = (artType == 0) ? dp(148) : (artType == 4 ? dp(58) : dp(96));
+                      LinearLayout row = null;
+                      for (int i = 0; i < filtered.size(); i++) {
+                          if (i % cols == 0) {
+                              row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
+                              gridContainer.addView(row);
+                          }
+                          final ArtOption ao = filtered.get(i);
+                          LinearLayout card = new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL);
+                          card.setBackground(makeRounded("ar".equals(ao.lang) ? "#143326" : "#111827", 10));
+                          card.setPadding(dp(4), dp(4), dp(4), dp(5));
+                          LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                          cardLp.setMargins(dp(3), dp(3), dp(3), dp(3)); card.setLayoutParams(cardLp);
+
+                          ImageView iv = new ImageView(this);
+                          iv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, imgH));
+                          iv.setScaleType((artType == 2 || artType == 3) ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
+                          iv.setBackgroundColor(Color.parseColor("#0B1120"));
+                          card.addView(iv);
+
+                          TextView cap = new TextView(this);
+                          cap.setText(langBadge(ao.lang) + (!ao.resolution.isEmpty() ? " • " + ao.resolution : "") + ("Fanart.tv".equals(ao.source) ? "\n✨ Fanart.tv" : ""));
+                          cap.setTextColor("ar".equals(ao.lang) ? Color.parseColor("#4ADE80") : Color.parseColor("#CBD5E1"));
+                          cap.setTextSize(9); cap.setGravity(Gravity.CENTER); cap.setPadding(0, dp(3), 0, 0); cap.setMaxLines(2);
+                          card.addView(cap);
+
+                          card.setOnClickListener(v -> {
+                              gDlg.dismiss();
+                              Toast.makeText(this, it.isRemote ? "جاري تحميل ورفع الصورة للفلاشة..." : "جاري تحميل وحفظ الصورة...", Toast.LENGTH_SHORT).show();
+                              new Thread(() -> {
+                                  try {
+                                      it.folder.mkdirs();
+                                      File dest = new File(it.folder, targetFn);
+                                      boolean ok = MediaHelper.downloadFile(ao.fullUrl, dest);
+                                      if (ok && it.isRemote) {
+                                          NetworkStorageHelper.uploadFile(buildNetConfig(), dest, it.remoteFolderPath, targetFn);
+                                      }
+                                      runOnUiThread(() -> {
+                                          Toast.makeText(this, ok ? (it.isRemote ? "✅ تم حفظ ورفع " + targetFn + " للفلاشة!" : "✅ تم حفظ " + targetFn + "!") : "فشل تحميل الصورة", Toast.LENGTH_LONG).show();
+                                          refreshAllLibraries();
+                                      });
+                                  } catch (Exception e) {
+                                      runOnUiThread(() -> Toast.makeText(this, "خطأ: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                                  }
+                              }).start();
+                          });
+
+                          row.addView(card);
+                          try {
+                              thumbPool.execute(() -> {
+                                  Bitmap bm = downloadBitmap(ao.thumbUrl);
+                                  if (bm == null && !ao.thumbUrl.equals(ao.fullUrl)) bm = downloadBitmap(ao.fullUrl);
+                                  Bitmap fBm = bm;
+                                  if (fBm != null) runOnUiThread(() -> iv.setImageBitmap(fBm));
+                              });
+                          } catch (Exception ignored) {}
+                      }
+                      if (row != null && filtered.size() % cols != 0) {
+                          for (int k = filtered.size() % cols; k < cols; k++) {
+                              View sp = new View(this);
+                              sp.setLayoutParams(new LinearLayout.LayoutParams(0, dp(10), 1f));
+                              row.addView(sp);
+                          }
+                      }
+                  };
+
+                  renderRef[0].run();
+                  gDlg.show();
+              }
+
+              private Bitmap downloadBitmap(String u) {
+                  try {
+                      HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                      c.setConnectTimeout(10000); c.setReadTimeout(15000);
+                      try (InputStream in = c.getInputStream()) { return BitmapFactory.decodeStream(in); }
+                      finally { c.disconnect(); }
+                  } catch (Exception e) { return null; }
+              }
               private void playVideo(File v) { if (v == null || !v.exists()) return; try { Intent i = new Intent(Intent.ACTION_VIEW); i.setDataAndType(Uri.fromFile(v), "video/*"); i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION); startActivity(Intent.createChooser(i, "تشغيل")); } catch (Exception ignored) {} }
               private void showManualSearchDialog(MediaHelper.MediaItem it) {
                   EditText etQ = new EditText(this); etQ.setText(it.displayTitle);
-                  new AlertDialog.Builder(this).setTitle("🔍 بحث يدوي").setView(etQ).setPositiveButton("بحث", (d, w) -> {
+                  new AlertDialog.Builder(this).setTitle(it.isRemote ? "🔍 بحث يدوي (رفع للفلاشة)" : "🔍 بحث يدوي").setView(etQ).setPositiveButton("بحث", (d, w) -> {
                       MediaHelper.ScrapeOptions opt = buildOptions();
-                      new Thread(() -> { try { JSONArray res = MediaHelper.searchTmdb(it.isMovie, etQ.getText().toString().trim(), null, opt.apiKey, opt.lang); int c = Math.min(10, res.length()); if (c == 0) return; String[] ch = new String[c]; int[] ids = new int[c]; for (int i = 0; i < c; i++) { JSONObject o = res.getJSONObject(i); ids[i] = o.getInt("id"); ch[i] = (it.isMovie ? o.optString("title") : o.optString("name")); } runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("اختر:").setItems(ch, (dlg, idx) -> { opt.force = true; new Thread(() -> { try { if (it.isMovie) MediaHelper.scrapeMovieById(it.folder, ids[idx], opt, this::appendLog); else MediaHelper.scrapeTvById(it.folder, ids[idx], opt, this::appendLog); runOnUiThread(this::refreshAllLibraries); } catch (Exception ignored) {} }).start(); }).show()); } catch (Exception ignored) {} }).start();
+                      Toast.makeText(this, "جاري البحث على TMDB...", Toast.LENGTH_SHORT).show();
+                      new Thread(() -> {
+                          try {
+                              JSONArray res = MediaHelper.searchTmdb(it.isMovie, etQ.getText().toString().trim(), null, opt.apiKey, opt.lang);
+                              int c = Math.min(12, res.length());
+                              if (c == 0) { runOnUiThread(() -> Toast.makeText(this, "لا توجد نتائج", Toast.LENGTH_SHORT).show()); return; }
+                              String[] ch = new String[c]; int[] ids = new int[c];
+                              for (int i = 0; i < c; i++) {
+                                  JSONObject o = res.getJSONObject(i); ids[i] = o.getInt("id");
+                                  String t = it.isMovie ? o.optString("title") : o.optString("name");
+                                  String ot = it.isMovie ? o.optString("original_title") : o.optString("original_name");
+                                  String dt = it.isMovie ? o.optString("release_date") : o.optString("first_air_date");
+                                  String yr = dt.length() >= 4 ? " (" + dt.substring(0, 4) + ")" : "";
+                                  ch[i] = t + yr + (!ot.isEmpty() && !ot.equalsIgnoreCase(t) ? " — " + ot : "");
+                              }
+                              runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("اختر النتيجة الصحيحة:").setItems(ch, (dlg, idx) -> {
+                                  opt.force = true;
+                                  Toast.makeText(this, it.isRemote ? "جاري التحديث والرفع للفلاشة..." : "جاري التحديث...", Toast.LENGTH_SHORT).show();
+                                  new Thread(() -> {
+                                      try {
+                                          if (it.isRemote) {
+                                              int up = NetworkStorageHelper.scrapeAndUploadRemoteFolderById(buildNetConfig(), it.remoteFolderPath, it.remoteName, it.isMovie, ids[idx], getCacheDir(), opt, this::appendNetLog);
+                                              MediaHelper.deleteRecursive(it.folder);
+                                              runOnUiThread(() -> { Toast.makeText(this, "✅ تم تحديث ورفع " + up + " ملف للفلاشة!", Toast.LENGTH_LONG).show(); refreshAllLibraries(); });
+                                          } else {
+                                              if (it.isMovie) MediaHelper.scrapeMovieById(it.folder, ids[idx], opt, this::appendLog);
+                                              else MediaHelper.scrapeTvById(it.folder, ids[idx], opt, this::appendLog);
+                                              runOnUiThread(() -> { Toast.makeText(this, "✅ تم التحديث!", Toast.LENGTH_SHORT).show(); refreshAllLibraries(); });
+                                          }
+                                      } catch (Exception e) {
+                                          runOnUiThread(() -> Toast.makeText(this, "خطأ: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                                      }
+                                  }).start();
+                              }).setNegativeButton("إلغاء", null).show());
+                          } catch (Exception e) {
+                              runOnUiThread(() -> Toast.makeText(this, "خطأ في البحث: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                          }
+                      }).start();
                   }).setNegativeButton("إلغاء", null).show();
               }
               private void scrapeSingleAuto(MediaHelper.MediaItem it) {
@@ -2480,15 +2858,15 @@ jobs:
           }
           EOF
 
-      - name: Build KodiMM Apex v9.0 APK
+      - name: Build KodiMM Apex v10.0 APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v9.apk
-          ls -lh KodiMM-Apex-v9.apk
+          cp app/build/outputs/apk/debug/app-debug.apk KodiMM-Apex-v10.apk
+          ls -lh KodiMM-Apex-v10.apk
 
-      - name: Upload KodiMM-Apex-v9.apk artifact
+      - name: Upload KodiMM-Apex-v10.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KodiMM-Apex-v9-APK
-          path: KodiMM-Apex-v9.apk
+          name: KodiMM-Apex-v10-APK
+          path: KodiMM-Apex-v10.apk
           retention-days: 30
