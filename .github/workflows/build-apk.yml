@@ -2668,7 +2668,7 @@ jobs:
                           boolean sel = activeFilter[0].equals(fd[0]);
                           TextView chip = new TextView(this); chip.setText(fd[1]); chip.setTextColor(Color.WHITE); chip.setTextSize(11); chip.setTypeface(null, sel ? Typeface.BOLD : Typeface.NORMAL);
                           chip.setPadding(dp(11), dp(6), dp(11), dp(6));
-                          chip.setBackground(makeRounded(sel ? ("AR".equals(fd[0]) ? "#16A34A" : accent()) : "#1E293B", 20));
+                          chip.setBackground(roundBg(sel ? ("AR".equals(fd[0]) ? "#16A34A" : accent()) : "#1E293B", 20));
                           LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT); clp.setMargins(dp(3), 0, dp(3), 0); chip.setLayoutParams(clp);
                           chip.setOnClickListener(v -> { activeFilter[0] = fd[0]; renderRef[0].run(); });
                           filterRow.addView(chip);
@@ -2700,7 +2700,7 @@ jobs:
                           }
                           final ArtOption ao = filtered.get(i);
                           LinearLayout card = new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL);
-                          card.setBackground(makeRounded("ar".equals(ao.lang) ? "#143326" : "#111827", 10));
+                          card.setBackground(roundBg("ar".equals(ao.lang) ? "#143326" : "#111827", 10));
                           card.setPadding(dp(4), dp(4), dp(4), dp(5));
                           LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
                           cardLp.setMargins(dp(3), dp(3), dp(3), dp(3)); card.setLayoutParams(cardLp);
